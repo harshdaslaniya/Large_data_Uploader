@@ -1,5 +1,6 @@
 const crypto = require('crypto');
 const http = require('http');
+const { Readable } = require('stream');
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const request = require('supertest');
@@ -26,7 +27,10 @@ const { buildObjectName } = require('../src/infrastructure/gcs/gcsAdapter');
 const { AppError } = require('../src/middlewares/errorHandler');
 
 function createMockGcsAdapter({ onUpload, failAfterChunks = null } = {}) {
+  const objects = new Map();
+
   return {
+    objects,
     async uploadStream({ importId, filename, contentType, stream, timestamp }) {
       const objectName = buildObjectName({ importId, filename, timestamp });
       const chunks = [];
@@ -41,7 +45,7 @@ function createMockGcsAdapter({ onUpload, failAfterChunks = null } = {}) {
               code: 'GCS_UPLOAD_FAILED',
             });
           }
-          chunks.push(chunk);
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
         }
       } catch (err) {
         if (!stream.destroyed) {
@@ -51,6 +55,7 @@ function createMockGcsAdapter({ onUpload, failAfterChunks = null } = {}) {
       }
 
       const buffer = Buffer.concat(chunks);
+      objects.set(objectName, buffer);
       if (onUpload) {
         onUpload({ importId, objectName, contentType, buffer });
       }
@@ -67,6 +72,33 @@ function createMockGcsAdapter({ onUpload, failAfterChunks = null } = {}) {
         generation: '1',
         metadata: {},
       };
+    },
+    createReadStream({ objectName }) {
+      const buffer = objects.get(objectName);
+      if (!buffer) {
+        return new Readable({
+          read() {
+            this.destroy(
+              new AppError(`GCS object not found: ${objectName}`, {
+                statusCode: 404,
+                code: 'GCS_OBJECT_NOT_FOUND',
+              })
+            );
+          },
+        });
+      }
+      return Readable.from(buffer);
+    },
+  };
+}
+
+function createMockImportQueue() {
+  const jobs = [];
+  return {
+    jobs,
+    async enqueueImportJob(payload) {
+      jobs.push(payload);
+      return { jobId: payload.importId, queueName: 'order-imports' };
     },
   };
 }
@@ -94,23 +126,28 @@ describe('POST /upload-orders End-to-End Integration (Live PostgreSQL + Mocked G
         logger,
       });
     const activeImportRepo = overrides.importRepository || importRepository;
+    const importQueue = overrides.importQueue || createMockImportQueue();
     const orderImportService = createOrderImportService({
       gcsStorageAdapter: mockGcs,
       gcsBucketName: 'mock-orders-bucket',
       importRepository: activeImportRepo,
       orderRepository,
+      importQueue,
       batchSize: overrides.batchSize ?? 2,
       errorBatchSize: overrides.errorBatchSize ?? 2,
       maxSampleErrors: overrides.maxSampleErrors ?? 10,
       logger,
     });
 
-    return createApp({
+    const app = createApp({
       config: overrides.config || config,
       logger,
       devAuthMiddleware,
       orderImportService,
     });
+    app.orderImportService = orderImportService;
+    app.importQueue = importQueue;
+    return app;
   }
 
   before(async () => {
@@ -234,7 +271,7 @@ describe('POST /upload-orders End-to-End Integration (Live PostgreSQL + Mocked G
       );
     if (latestImport.rows[0]) {
       createdImportIds.push(latestImport.rows[0].id);
-      assert.equal(latestImport.rows[0].status, 'FAILED');
+      assert.equal(latestImport.rows[0].status, 'UPLOAD_FAILED');
     }
   });
 
@@ -267,17 +304,24 @@ describe('POST /upload-orders End-to-End Integration (Live PostgreSQL + Mocked G
         contentType: 'text/csv',
       });
 
-    assert.equal(firstRes.status, 201);
+    assert.equal(firstRes.status, 202);
     createdImportIds.push(firstRes.body.importId);
-
-    assert.equal(firstRes.body.status, 'COMPLETED_WITH_ERRORS');
-    assert.equal(firstRes.body.totalRows, 5);
-    assert.equal(firstRes.body.validRows, 3);
-    assert.equal(firstRes.body.invalidRows, 2);
-    assert.equal(firstRes.body.insertedRows, 3);
-    assert.equal(firstRes.body.duplicateRows, 0);
+    assert.equal(firstRes.body.status, 'QUEUED');
     assert.match(firstRes.body.gcsObjectPath, /^imports\/.+\-mixed-orders\.csv$/);
     assert.equal(uploadedBlobs[0].buffer.toString('utf8'), csv);
+    assert.equal(app.importQueue.jobs.length, 1);
+    assert.equal(app.importQueue.jobs[0].importId, firstRes.body.importId);
+
+    const firstProcessed = await app.orderImportService.processQueuedImport({
+      importId: firstRes.body.importId,
+      attemptNumber: 1,
+    });
+    assert.equal(firstProcessed.status, 'COMPLETED_WITH_ERRORS');
+    assert.equal(firstProcessed.totalRows, 5);
+    assert.equal(firstProcessed.validRows, 3);
+    assert.equal(firstProcessed.invalidRows, 2);
+    assert.equal(firstProcessed.insertedRows, 3);
+    assert.equal(firstProcessed.duplicateRows, 0);
 
     // Verify shard placement and exact decimal string persistence
     const shard2Res = await manager
@@ -333,16 +377,27 @@ describe('POST /upload-orders End-to-End Integration (Live PostgreSQL + Mocked G
         contentType: 'text/csv',
       });
 
-    assert.equal(dupRes.status, 201);
+    assert.equal(dupRes.status, 202);
     createdImportIds.push(dupRes.body.importId);
-    assert.equal(dupRes.body.status, 'COMPLETED');
-    assert.equal(dupRes.body.insertedRows, 0);
-    assert.equal(dupRes.body.duplicateRows, 2);
+    assert.equal(dupRes.body.status, 'QUEUED');
+
+    const dupProcessed = await app.orderImportService.processQueuedImport({
+      importId: dupRes.body.importId,
+      attemptNumber: 1,
+    });
+    assert.equal(dupProcessed.status, 'COMPLETED');
+    assert.equal(dupProcessed.insertedRows, 0);
+    assert.equal(dupProcessed.duplicateRows, 2);
   });
 
-  it('tracks PROCESSING before completion and marks COMPLETED only after all persistence finishes', async () => {
+  it('tracks QUEUED -> PROCESSING -> COMPLETED lifecycle only after all persistence finishes', async () => {
     const seenStatusesDuringInsert = [];
-    const baseOrderRepo = createOrderRepository({ shardRouter, logger });
+    const baseOrderRepo = createOrderRepository({
+      shardRouter,
+      orderRegistryRepository,
+      getShardPoolById: (id) => manager.getShardPool(id),
+      logger,
+    });
     const trackingOrderRepo = {
       async insertOrderBatch(params) {
         const currentImport = await importRepository.findImportById(params.importId);
@@ -366,8 +421,15 @@ describe('POST /upload-orders End-to-End Integration (Live PostgreSQL + Mocked G
         contentType: 'text/csv',
       });
 
-    assert.equal(res.status, 201);
+    assert.equal(res.status, 202);
     createdImportIds.push(res.body.importId);
+    assert.equal(res.body.status, 'QUEUED');
+
+    await app.orderImportService.processQueuedImport({
+      importId: res.body.importId,
+      attemptNumber: 1,
+    });
+
     assert.deepEqual(seenStatusesDuringInsert, [{ status: 'PROCESSING', completedAt: null }]);
 
     const finalImport = await importRepository.findImportById(res.body.importId);
@@ -375,7 +437,7 @@ describe('POST /upload-orders End-to-End Integration (Live PostgreSQL + Mocked G
     assert.ok(finalImport.completed_at instanceof Date);
   });
 
-  it('marks import FAILED when GCS fails or when a shard batch transaction fails', async () => {
+  it('marks import UPLOAD_FAILED when GCS upload fails and FAILED when worker shard transaction fails permanently', async () => {
     // 1. GCS upload failure
     const gcsFailApp = buildAppWithGcs(createMockGcsAdapter({ failAfterChunks: 1 }));
     const ordGcs = `ord-${testRunTag}-gcsfail`;
@@ -398,10 +460,10 @@ describe('POST /upload-orders End-to-End Integration (Live PostgreSQL + Mocked G
         "SELECT id, status, error_summary FROM imports WHERE original_filename = 'gcs-fail.csv' ORDER BY created_at DESC LIMIT 1"
       );
     createdImportIds.push(failedGcsRow.rows[0].id);
-    assert.equal(failedGcsRow.rows[0].status, 'FAILED');
+    assert.equal(failedGcsRow.rows[0].status, 'UPLOAD_FAILED');
     assert.match(failedGcsRow.rows[0].error_summary, /simulated network reset/);
 
-    // 2. Shard DB failure mid-import
+    // 2. Shard DB failure mid-import during background worker execution
     const failingOrderRepo = {
       async insertOrderBatch() {
         throw new Error('simulated shard commit failure');
@@ -420,19 +482,27 @@ describe('POST /upload-orders End-to-End Integration (Live PostgreSQL + Mocked G
         contentType: 'text/csv',
       });
 
-    assert.equal(dbFailRes.status, 500);
+    assert.equal(dbFailRes.status, 202);
+    createdImportIds.push(dbFailRes.body.importId);
+
+    await assert.rejects(
+      () =>
+        dbFailApp.orderImportService.processQueuedImport({
+          importId: dbFailRes.body.importId,
+          attemptNumber: 1,
+          willRetry: false,
+        }),
+      /simulated shard commit failure/
+    );
 
     const failedDbRow = await manager
       .getControlPool()
-      .query(
-        "SELECT id, status, error_summary FROM imports WHERE original_filename = 'db-fail.csv' ORDER BY created_at DESC LIMIT 1"
-      );
-    createdImportIds.push(failedDbRow.rows[0].id);
+      .query('SELECT id, status, error_summary FROM imports WHERE id = $1', [dbFailRes.body.importId]);
     assert.equal(failedDbRow.rows[0].status, 'FAILED');
     assert.match(failedDbRow.rows[0].error_summary, /simulated shard commit failure/);
   });
 
-  it('aborts streaming ingestion and marks import FAILED when the client disconnects mid-upload', async () => {
+  it('aborts streaming ingestion and marks import UPLOAD_FAILED when the client disconnects mid-upload', async () => {
     const app = buildAppWithGcs(createMockGcsAdapter());
     const server = app.listen(0);
     const { port } = server.address();
@@ -482,7 +552,7 @@ describe('POST /upload-orders End-to-End Integration (Live PostgreSQL + Mocked G
 
       assert.ok(disconnectedRow.rows[0], 'Expected import row to be recorded before disconnect');
       createdImportIds.push(disconnectedRow.rows[0].id);
-      assert.equal(disconnectedRow.rows[0].status, 'FAILED');
+      assert.equal(disconnectedRow.rows[0].status, 'UPLOAD_FAILED');
     } finally {
       await new Promise((resolve) => server.close(resolve));
     }

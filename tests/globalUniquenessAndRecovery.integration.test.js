@@ -1,4 +1,5 @@
 const crypto = require('crypto');
+const { Readable } = require('stream');
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const request = require('supertest');
@@ -26,14 +27,19 @@ const { createDevAuthMiddleware } = require('../src/middlewares/devAuth');
 const { buildObjectName } = require('../src/infrastructure/gcs/gcsAdapter');
 
 function createMockGcs() {
+  const objects = new Map();
+
   return {
+    objects,
     async uploadStream({ importId, filename, contentType, stream, timestamp }) {
       const chunks = [];
       for await (const chunk of stream) {
-        chunks.push(chunk);
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
       }
-      const bytes = Buffer.concat(chunks).length;
+      const buffer = Buffer.concat(chunks);
+      const bytes = buffer.length;
       const objectName = buildObjectName({ importId, filename, timestamp });
+      objects.set(objectName, buffer);
       return {
         bucket: 'mock-orders-bucket',
         objectName,
@@ -46,6 +52,28 @@ function createMockGcs() {
         generation: '1',
         metadata: {},
       };
+    },
+    createReadStream({ objectName }) {
+      const buffer = objects.get(objectName);
+      if (!buffer) {
+        return new Readable({
+          read() {
+            this.destroy(new Error(`Mock GCS object not found: ${objectName}`));
+          },
+        });
+      }
+      return Readable.from(buffer);
+    },
+  };
+}
+
+function createMockImportQueue() {
+  const jobs = [];
+  return {
+    jobs,
+    async enqueueImportJob(payload) {
+      jobs.push(payload);
+      return { jobId: payload.importId, queueName: 'order-imports' };
     },
   };
 }
@@ -83,22 +111,27 @@ describe('Global order_id Uniqueness & Partial-Commit Retry Safety (Live Postgre
       logger,
     });
 
+    const importQueue = createMockImportQueue();
     const orderImportService = createOrderImportService({
       gcsStorageAdapter: createMockGcs(),
       gcsBucketName: 'mock-orders-bucket',
       importRepository,
       orderRepository,
+      importQueue,
       batchSize,
       errorBatchSize: 50,
       logger,
     });
 
-    return createApp({
+    const app = createApp({
       config,
       logger,
       devAuthMiddleware,
       orderImportService,
     });
+    app.orderImportService = orderImportService;
+    app.importQueue = importQueue;
+    return app;
   }
 
   before(async () => {
@@ -185,12 +218,18 @@ describe('Global order_id Uniqueness & Partial-Commit Retry Safety (Live Postgre
       .set('Authorization', `Bearer ${devAuthConfig.token}`)
       .attach('file', Buffer.from(csv1), { filename: 'dup-matrix-1.csv', contentType: 'text/csv' });
 
-    assert.equal(res1.status, 201);
+    assert.equal(res1.status, 202);
     createdImportIds.push(res1.body.importId);
-    assert.equal(res1.body.totalRows, 7);
-    assert.equal(res1.body.validRows, 7);
-    assert.equal(res1.body.insertedRows, 4);
-    assert.equal(res1.body.duplicateRows, 3);
+    assert.equal(res1.body.status, 'QUEUED');
+
+    const proc1 = await app.orderImportService.processQueuedImport({
+      importId: res1.body.importId,
+      attemptNumber: 1,
+    });
+    assert.equal(proc1.totalRows, 7);
+    assert.equal(proc1.validRows, 7);
+    assert.equal(proc1.insertedRows, 4);
+    assert.equal(proc1.duplicateRows, 3);
 
     // Upload 2: cross-import duplicate targeting DIFFERENT customer_id (cust_1002 -> shard_1)
     const csv2 = [
@@ -203,10 +242,16 @@ describe('Global order_id Uniqueness & Partial-Commit Retry Safety (Live Postgre
       .set('Authorization', `Bearer ${devAuthConfig.token}`)
       .attach('file', Buffer.from(csv2), { filename: 'dup-matrix-2.csv', contentType: 'text/csv' });
 
-    assert.equal(res2.status, 201);
+    assert.equal(res2.status, 202);
     createdImportIds.push(res2.body.importId);
-    assert.equal(res2.body.insertedRows, 0);
-    assert.equal(res2.body.duplicateRows, 1);
+    assert.equal(res2.body.status, 'QUEUED');
+
+    const proc2 = await app.orderImportService.processQueuedImport({
+      importId: res2.body.importId,
+      attemptNumber: 1,
+    });
+    assert.equal(proc2.insertedRows, 0);
+    assert.equal(proc2.duplicateRows, 1);
 
     // Assert NO order_id exists on more than one shard across all physical shards
     const allIds = [idSameBatch, idCrossCustSameBatch, idCrossBatch, idCrossImport];
@@ -284,16 +329,20 @@ describe('Global order_id Uniqueness & Partial-Commit Retry Safety (Live Postgre
       .set('Authorization', `Bearer ${devAuthConfig.token}`)
       .attach('file', Buffer.from(csv), { filename: `partial-${runTag}.csv`, contentType: 'text/csv' });
 
-    assert.equal(failRes.status, 500);
+    assert.equal(failRes.status, 202);
+    createdImportIds.push(failRes.body.importId);
 
-    const failedImport = await manager
-      .getControlPool()
-      .query(
-        'SELECT * FROM imports WHERE original_filename = $1 ORDER BY created_at DESC LIMIT 1',
-        [`partial-${runTag}.csv`]
-      );
-    const imp1 = failedImport.rows[0];
-    createdImportIds.push(imp1.id);
+    await assert.rejects(
+      () =>
+        failingShard2App.orderImportService.processQueuedImport({
+          importId: failRes.body.importId,
+          attemptNumber: 1,
+          willRetry: false,
+        }),
+      /simulated shard_2 outage/
+    );
+
+    const imp1 = await importRepository.findImportById(failRes.body.importId);
 
     // Partial failure counters must reflect reality (not zeros)
     assert.equal(imp1.status, 'FAILED');
@@ -327,15 +376,21 @@ describe('Global order_id Uniqueness & Partial-Commit Retry Safety (Live Postgre
       .set('Authorization', `Bearer ${devAuthConfig.token}`)
       .attach('file', Buffer.from(csv), { filename: `partial-${runTag}.csv`, contentType: 'text/csv' });
 
-    assert.equal(retryRes.status, 201);
+    assert.equal(retryRes.status, 202);
     createdImportIds.push(retryRes.body.importId);
+    assert.equal(retryRes.body.status, 'QUEUED');
 
-    assert.equal(retryRes.body.status, 'COMPLETED_WITH_ERRORS');
-    assert.equal(retryRes.body.totalRows, 5);
-    assert.equal(retryRes.body.validRows, 4);
-    assert.equal(retryRes.body.invalidRows, 1);
-    assert.equal(retryRes.body.insertedRows, 2); // missing shard_2 rows inserted
-    assert.equal(retryRes.body.duplicateRows, 2); // shard_1 rows skipped idempotently
+    const retryProc = await healthyApp.orderImportService.processQueuedImport({
+      importId: retryRes.body.importId,
+      attemptNumber: 1,
+    });
+
+    assert.equal(retryProc.status, 'COMPLETED_WITH_ERRORS');
+    assert.equal(retryProc.totalRows, 5);
+    assert.equal(retryProc.validRows, 4);
+    assert.equal(retryProc.invalidRows, 1);
+    assert.equal(retryProc.insertedRows, 2); // missing shard_2 rows inserted
+    assert.equal(retryProc.duplicateRows, 2); // shard_1 rows skipped idempotently
 
     const s1AfterRetry = await manager
       .getShardPool('shard_1')
@@ -394,10 +449,15 @@ describe('Global order_id Uniqueness & Partial-Commit Retry Safety (Live Postgre
       .set('Authorization', `Bearer ${devAuthConfig.token}`)
       .attach('file', Buffer.from(csv), { filename: 'crash-recovery.csv', contentType: 'text/csv' });
 
-    assert.equal(res.status, 201);
+    assert.equal(res.status, 202);
     createdImportIds.push(res.body.importId);
-    assert.equal(res.body.insertedRows, 1); // crashedUncommittedOrder inserted
-    assert.equal(res.body.duplicateRows, 1); // crashedCommittedOrder reconciled as duplicate
+
+    const proc = await app.orderImportService.processQueuedImport({
+      importId: res.body.importId,
+      attemptNumber: 1,
+    });
+    assert.equal(proc.insertedRows, 1); // crashedUncommittedOrder inserted
+    assert.equal(proc.duplicateRows, 1); // crashedCommittedOrder reconciled as duplicate
 
     const regStates = await manager
       .getControlPool()
@@ -466,13 +526,24 @@ describe('Global order_id Uniqueness & Partial-Commit Retry Safety (Live Postgre
         }),
     ]);
 
-    assert.equal(resA.status, 201);
-    assert.equal(resB.status, 201);
+    assert.equal(resA.status, 202);
+    assert.equal(resB.status, 202);
     createdImportIds.push(resA.body.importId, resB.body.importId);
 
+    const [procA, procB] = await Promise.all([
+      racingApp.orderImportService.processQueuedImport({
+        importId: resA.body.importId,
+        attemptNumber: 1,
+      }),
+      racingApp.orderImportService.processQueuedImport({
+        importId: resB.body.importId,
+        attemptNumber: 1,
+      }),
+    ]);
+
     // Exactly one concurrent import inserted it and the other counted it as a duplicate
-    assert.equal(resA.body.insertedRows + resB.body.insertedRows, 1);
-    assert.equal(resA.body.duplicateRows + resB.body.duplicateRows, 1);
+    assert.equal(procA.insertedRows + procB.insertedRows, 1);
+    assert.equal(procA.duplicateRows + procB.duplicateRows, 1);
 
     const s1Count = await manager
       .getShardPool('shard_1')

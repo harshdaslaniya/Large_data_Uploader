@@ -56,6 +56,25 @@ services:
       retries: 10
       start_period: 5s
 
+  redis:
+    image: redis:7-alpine
+    container_name: orders-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    expose:
+      - "6379"
+    ports:
+      # Bound strictly to localhost loopback so host tests/scripts work without exposing Redis publicly.
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
   app:
     build:
       context: .
@@ -68,6 +87,8 @@ services:
       postgres-shard-1:
         condition: service_healthy
       postgres-shard-2:
+        condition: service_healthy
+      redis:
         condition: service_healthy
     ports:
       - "${PORT:-3000}:3000"
@@ -89,6 +110,11 @@ services:
       PG_CONNECTION_TIMEOUT_MS: ${PG_CONNECTION_TIMEOUT_MS:-5000}
       CONTROL_DATABASE_URL: postgres://${CONTROL_DB_USER}:${CONTROL_DB_PASSWORD}@postgres-control:5432/${CONTROL_DB_NAME}
       SHARD_URLS: shard_1=postgres://${SHARD_1_DB_USER}:${SHARD_1_DB_PASSWORD}@postgres-shard-1:5432/${SHARD_1_DB_NAME},shard_2=postgres://${SHARD_2_DB_USER}:${SHARD_2_DB_PASSWORD}@postgres-shard-2:5432/${SHARD_2_DB_NAME}
+      REDIS_URL: redis://redis:6379
+      IMPORT_QUEUE_NAME: ${IMPORT_QUEUE_NAME:-order-imports}
+      IMPORT_JOB_ATTEMPTS: ${IMPORT_JOB_ATTEMPTS:-4}
+      IMPORT_JOB_BACKOFF_MS: ${IMPORT_JOB_BACKOFF_MS:-2000}
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-2}
       DEV_AUTH_TOKEN: ${DEV_AUTH_TOKEN:-}
       DEV_AUTH_USER_ID: ${DEV_AUTH_USER_ID:-}
       DEV_AUTH_USER_NAME: ${DEV_AUTH_USER_NAME:-Demo Admin}
@@ -108,7 +134,60 @@ services:
       retries: 5
       start_period: 10s
 
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: orders-import-worker
+    restart: unless-stopped
+    command: ["node", "src/workers/importWorker.js"]
+    depends_on:
+      postgres-control:
+        condition: service_healthy
+      postgres-shard-1:
+        condition: service_healthy
+      postgres-shard-2:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      NODE_ENV: ${NODE_ENV:-development}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      SERVICE_NAME: ${SERVICE_NAME:-order-import-service}
+      GCP_PROJECT_ID: ${GCP_PROJECT_ID:?GCP_PROJECT_ID is required}
+      GCS_BUCKET_NAME: ${GCS_BUCKET_NAME:?GCS_BUCKET_NAME is required}
+      GOOGLE_APPLICATION_CREDENTIALS: /run/secrets/adc/application_default_credentials.json
+      VIRTUAL_SHARD_COUNT: ${VIRTUAL_SHARD_COUNT:-64}
+      SHARD_REGISTRY_CACHE_TTL_MS: ${SHARD_REGISTRY_CACHE_TTL_MS:-30000}
+      BATCH_SIZE: ${BATCH_SIZE:-500}
+      ERROR_BATCH_SIZE: ${ERROR_BATCH_SIZE:-500}
+      PG_POOL_MAX: ${PG_POOL_MAX:-10}
+      PG_IDLE_TIMEOUT_MS: ${PG_IDLE_TIMEOUT_MS:-30000}
+      PG_CONNECTION_TIMEOUT_MS: ${PG_CONNECTION_TIMEOUT_MS:-5000}
+      CONTROL_DATABASE_URL: postgres://${CONTROL_DB_USER}:${CONTROL_DB_PASSWORD}@postgres-control:5432/${CONTROL_DB_NAME}
+      SHARD_URLS: shard_1=postgres://${SHARD_1_DB_USER}:${SHARD_1_DB_PASSWORD}@postgres-shard-1:5432/${SHARD_1_DB_NAME},shard_2=postgres://${SHARD_2_DB_USER}:${SHARD_2_DB_PASSWORD}@postgres-shard-2:5432/${SHARD_2_DB_NAME}
+      REDIS_URL: redis://redis:6379
+      IMPORT_QUEUE_NAME: ${IMPORT_QUEUE_NAME:-order-imports}
+      IMPORT_JOB_ATTEMPTS: ${IMPORT_JOB_ATTEMPTS:-4}
+      IMPORT_JOB_BACKOFF_MS: ${IMPORT_JOB_BACKOFF_MS:-2000}
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-2}
+    volumes:
+      - "${ADC_CREDENTIALS_PATH:?Set ADC_CREDENTIALS_PATH to your local gcloud ADC JSON file}:/run/secrets/adc/application_default_credentials.json:ro"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "const net=require('net');const s=net.connect(6379,'redis',()=>{s.end();process.exit(0);});s.on('error',()=>process.exit(1));",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
 volumes:
   postgres_control_data:
   postgres_shard_1_data:
   postgres_shard_2_data:
+  redis_data:

@@ -7,9 +7,10 @@ Scalable Node.js + Express backend for ingesting large CSV order datasets (~10,0
 ## 1. Project Overview & Requirements
 
 Core assessment capabilities implemented:
-- **`POST /upload-orders`:** Accepts a multipart CSV file, streams the raw file to GCS via ADC while concurrently stream-parsing and validating rows, routes valid orders by `customer_id`, persists them in bounded transactional batches across PostgreSQL shards, and records row-level validation errors in the control database.
-- **Read APIs:** `GET /orders/:orderId` (O(1) single-shard lookup via `order_registry`), `GET /orders?customerId=...` (single-shard paginated query), `GET /imports/:id` (import lifecycle & counters), and `GET /health` (liveness).
-- **Zero full-file buffering:** Uses `busboy` + coordinated lockstep stream fan-out (`streamFanout.js`) + `csv-parse` async iteration (`for await`) so HTTP socket, GCS upload, and PostgreSQL batching stay memory-bounded.
+- **`POST /upload-orders` (`202 Accepted`):** Accepts a multipart CSV file, streams the raw file directly to GCS via ADC, records the import as `QUEUED`, enqueues a BullMQ job on Redis (`jobId = importId`), and returns `202 Accepted` without waiting for row parsing or database persistence.
+- **Background Worker (`src/workers/importWorker.js`):** Consumes BullMQ jobs with configurable `WORKER_CONCURRENCY`, streams the CSV back from GCS (`createReadStream`), parses and validates rows in bounded memory, routes valid orders by `customer_id`, persists transactional batches across PostgreSQL shards, retries transient errors with exponential backoff, and fails permanent errors immediately (`UnrecoverableError`).
+- **Read APIs:** `GET /orders/:orderId` (O(1) single-shard lookup via `order_registry`), `GET /orders?customerId=...` (single-shard paginated query), `GET /imports/:id` (import lifecycle, `retryCount`, counters, and `errorSummary`), and `GET /health` (liveness).
+- **Zero full-file buffering:** Uses `busboy` → GCS streaming (`createWriteStream({ resumable: false })`) in the API, and GCS `createReadStream()` → `csv-parse` async iteration (`for await`) in the worker so HTTP socket, GCS, and PostgreSQL batching remain memory-bounded.
 - **No hardcoded secrets or 2-shard limits:** Uses GCP ADC (no service-account JSON keys) and supports `1..N` physical PostgreSQL shards via `SHARD_URLS`.
 
 ---
@@ -20,56 +21,63 @@ Core assessment capabilities implemented:
 Client (multipart/form-data + Bearer dev token)
   │
   ▼
-Express App (src/app.js)
+Express API (src/app.js)
   ├─ GET /health                         ──▶ Liveness check
   ├─ GET /dev/me                         ──▶ Dev-only identity check (disabled in production)
-  ├─ GET /imports/:id                    ──▶ orders_control.imports
+  ├─ GET /imports/:id                    ──▶ orders_control.imports (status, retryCount, counters)
   ├─ GET /orders?customerId=...          ──▶ shardRouter(customer_id) ──▶ single shard DB
   ├─ GET /orders/:orderId                ──▶ order_registry ──▶ single shard DB
   └─ POST /upload-orders (Busboy stream)
        │
-       ▼
-  orderImportService (creates PROCESSING import row in orders_control)
-       │
-       ▼
-  fanOutReadableStream (lockstep backpressure + bidirectional failure abort)
-       ├─▶ gcsAdapter.uploadStream()     ──▶ GCS Bucket (ADC, write-only IAM)
-       └─▶ processOrderCsvStream()       ──▶ csv-parse + row/header validators
-             ├─▶ Valid batch (<= BATCH_SIZE)
-             │     ├─▶ shardRouter.resolveOrderTarget(customer_id)
-             │     ├─▶ orderRegistryRepository.claimOrders (PENDING + claim_token)
-             │     ├─▶ Per-shard TX: BEGIN -> INSERT ... UNNEST ON CONFLICT DO NOTHING -> COMMIT
-             │     └─▶ confirmCommittedOrders (COMMITTED) or releasePendingClaims on rollback
-             └─▶ Invalid batch (<= ERROR_BATCH_SIZE)
-                   └─▶ importRepository.insertImportErrors() (orders_control.import_errors)
+       ├─▶ Create UPLOADING row in orders_control.imports
+       ├─▶ gcsAdapter.uploadStream()     ──▶ GCS Bucket (ADC, write stream)
+       ├─▶ Mark QUEUED + importQueue.enqueueImportJob() ──▶ Redis / BullMQ
+       └─▶ Return HTTP 202 Accepted ({ importId, status: "QUEUED", jobId })
+
+BullMQ Background Worker (src/workers/importWorker.js)
+  │
+  ├─▶ Atomic claimForProcessing (QUEUED | PROCESSING | FAILED -> PROCESSING)
+  ├─▶ gcsAdapter.createReadStream()      ──▶ Stream CSV directly from GCS
+  ├─▶ processOrderCsvStream()            ──▶ csv-parse + row/header validators
+  │     ├─▶ Valid batch (<= BATCH_SIZE)
+  │     │     ├─▶ shardRouter.resolveOrderTarget(customer_id)
+  │     │     ├─▶ orderRegistryRepository.claimOrders (PENDING + claim_token + stale reclaim)
+  │     │     ├─▶ Per-shard TX: BEGIN -> INSERT ... UNNEST ON CONFLICT DO NOTHING -> COMMIT
+  │     │     └─▶ confirmCommittedOrders (COMMITTED) or releasePendingClaims on rollback
+  │     └─▶ Invalid batch (<= ERROR_BATCH_SIZE)
+  │           └─▶ importRepository.insertImportErrors() (idempotent ON CONFLICT DO NOTHING)
+  └─▶ Terminal state: COMPLETED / COMPLETED_WITH_ERRORS / retry backoff / FAILED (UnrecoverableError)
 ```
 
 ### Project Layout
 ```text
 src/
   app.js                                 # Express app factory (testable without listening)
-  server.js                              # Composition root, HTTP server, graceful shutdown
+  server.js                              # Composition root, HTTP server, Redis/BullMQ & graceful shutdown
+  workers/
+    importWorker.js                      # BullMQ background worker process & graceful shutdown
   config/env.js                          # Zod environment parsing and requirement guards
-  controllers/                           # health, orderUpload, orderRead, importRead
+  controllers/                           # health, orderUpload (202), orderRead, importRead
   routes/                                # Express route definitions
   middlewares/                           # requestLogger, errorHandler, devAuth (dev-only)
   infrastructure/
-    gcs/                                 # ADC streaming GCS adapter + smoke test
+    gcs/                                 # ADC streaming GCS adapter (uploadStream + createReadStream) + smoke test
     postgres/                            # N-shard pg.Pool manager, SQL migrator, seeders
+    queue/                               # IORedis connection manager & BullMQ importQueue wrapper
   modules/
-    imports/                             # importRepository, csvOrderProcessor, validationErrorCollector, orderImportService
+    imports/                             # importRepository, importErrorClassifier, csvOrderProcessor, validationErrorCollector, orderImportService
     orders/                              # orderRegistryRepository, orderRepository
     shards/                              # hasher (SHA-256), shardRegistryRepository, shardRouter (TTL cache)
     users/                               # userRepository (dev-only auth lookup)
   validators/                            # headerNormalizer, orderNormalizer, orderRowValidator
   utils/                                 # logger (Pino + redaction), streamFanout
 database/migrations/
-  control/                               # 001..005 SQL migrations for orders_control
+  control/                               # 001..006 SQL migrations for orders_control
   shards/                                # 001 SQL migration applied to all order shards
-scripts/benchmark10k.js                  # Live 10,000-row HTTP end-to-end benchmark
+scripts/benchmark10k.js                  # Live 10,000-row async HTTP (202 + polling) benchmark
 samples/smoke-orders.csv                 # Small sample CSV
 postman_collection.json                  # Ready-to-import Postman collection
-tests/                                   # 17 unit & integration test suites
+tests/                                   # Unit, PostgreSQL shard, and Redis/BullMQ worker E2E test suites
 Dockerfile
 compose.yaml
 .env.example
@@ -120,6 +128,11 @@ cp .env.example .env
 | `CONTROL_DATABASE_URL` | PostgreSQL URL for `orders_control` | `postgres://...localhost:55432/orders_control` |
 | `SHARD_URLS` | Comma-separated `<physical_shard_id>=<postgres_url>` pairs for any `N` shards | `shard_1=...,shard_2=...` |
 | `PG_POOL_MAX` / `PG_*_TIMEOUT_MS` | `pg.Pool` tuning | `10` / `30000` / `5000` |
+| `REDIS_URL` / `REDIS_PORT` | Redis connection URL (Docker uses `redis://redis:6379`) and host loopback port | `redis://localhost:6379` / `6379` |
+| `IMPORT_QUEUE_NAME` | BullMQ queue name | `order-imports` |
+| `IMPORT_JOB_ATTEMPTS` | Max total BullMQ attempts for transient errors | `4` |
+| `IMPORT_JOB_BACKOFF_MS` | Initial exponential backoff delay (ms) | `2000` |
+| `WORKER_CONCURRENCY` | Parallel jobs per worker process | `2` |
 | `DEV_AUTH_TOKEN` | Development-only Bearer token (forbidden in `production`) | Set locally in `.env` |
 | `DEV_AUTH_USER_ID` | UUID of seeded dev admin user | `00000000-0000-4000-8000-000000000001` |
 
@@ -146,8 +159,10 @@ cp .env.example .env
 ## 6. GCS Bucket IAM Requirements
 
 - Set `GCP_PROJECT_ID` and `GCS_BUCKET_NAME` in `.env`.
-- Minimal bucket IAM role required: **`roles/storage.objectCreator`** (Storage Object Creator).
-- The GCS adapter (`src/infrastructure/gcs/gcsAdapter.js`) initializes `new Storage({ projectId })` using ADC and uses write-only streaming (`createWriteStream({ resumable: false })`). It **never** attempts to read, list, or delete objects from GCS.
+- Minimal bucket IAM permissions required:
+  - API uploads (`uploadStream` via `createWriteStream({ resumable: false })`): **`roles/storage.objectCreator`**
+  - Background worker reads (`createReadStream` from GCS): **`roles/storage.objectViewer`** *(if missing, worker fails immediately with `403 GCS_ACCESS_DENIED` as an `UnrecoverableError` with 0 retries)*
+- Neither service deletes or mutates objects in GCS.
 - Smoke-test real ADC upload directly:
   ```bash
   npm run smoke:gcs
@@ -155,20 +170,22 @@ cp .env.example .env
 
 ---
 
-## 7. PostgreSQL & Full-Stack Docker Setup
+## 7. PostgreSQL, Redis & Full-Stack Docker Setup
 
-`compose.yaml` runs four services with health checks and persistent volumes:
+`compose.yaml` runs six services with health checks and persistent volumes:
 - `postgres-control` (`orders_control`, host port `55432` to avoid colliding with a host PostgreSQL on `5432`)
 - `postgres-shard-1` (`orders_shard_1`, host port `55433`)
 - `postgres-shard-2` (`orders_shard_2`, host port `55434`)
-- `app` (Node.js 22 Alpine container running as non-root `USER node`, port `3000`, `depends_on` all 3 DBs healthy)
+- `redis` (`redis:7-alpine`, AOF persistence, bound strictly to `127.0.0.1:6379`)
+- `app` (Express API container running as non-root `USER node`, port `3000`, `depends_on` all 3 DBs and `redis` healthy)
+- `worker` (BullMQ background worker running `node src/workers/importWorker.js` as non-root `USER node`, `depends_on` all 3 DBs and `redis` healthy)
 
-Start PostgreSQL databases only (for local Node.js development & `npm test`):
+Start PostgreSQL & Redis infrastructure only (for local Node.js development & `npm test`):
 ```bash
-docker compose up -d --wait postgres-control postgres-shard-1 postgres-shard-2
+docker compose up -d --wait postgres-control postgres-shard-1 postgres-shard-2 redis
 ```
 
-Or build and start the entire 4-container stack:
+Or build and start the entire 6-container stack:
 ```bash
 docker compose up -d --build --wait
 docker compose ps
@@ -193,9 +210,10 @@ npm run seed:shards
 
 ## 9. Starting the Application
 
-- **Local Node.js:**
+- **Local Node.js (2 terminals — API + Worker):**
   ```bash
-  npm start       # or `npm run dev` with node --watch
+  npm start       # Terminal 1: HTTP API server (`node src/server.js`)
+  npm run worker  # Terminal 2: BullMQ worker (`node src/workers/importWorker.js`)
   ```
 - **Docker Compose:**
   ```bash
@@ -241,24 +259,23 @@ curl -X POST http://localhost:3000/upload-orders \
   -H "Authorization: Bearer YOUR_DEV_AUTH_TOKEN" \
   -F "file=@samples/smoke-orders.csv;type=text/csv"
 ```
-Response (`201 Created`):
+Response (`202 Accepted`):
 ```json
 {
-  "importId": "c1798829-2dd0-489b-88e7-9e28769bed1e",
-  "status": "COMPLETED_WITH_ERRORS",
-  "totalRows": 10000,
-  "validRows": 9990,
-  "invalidRows": 10,
-  "insertedRows": 9985,
-  "duplicateRows": 5,
+  "importId": "e520fe44-a1bc-4921-b246-f577367c1e39",
+  "status": "QUEUED",
+  "originalFilename": "smoke-orders.csv",
+  "contentType": "text/csv",
+  "fileSizeBytes": 672890,
   "gcsBucket": "order-import-files-harsh-2026",
-  "gcsObjectPath": "imports/c1798829-2dd0-489b-88e7-9e28769bed1e/2026-12-03T15-22-41-278Z-benchmark.csv",
-  "sampleErrors": [],
-  "droppedSampleCount": 0
+  "gcsObjectPath": "imports/e520fe44-a1bc-4921-b246-f577367c1e39/2026-12-04T03-35-31-259Z-smoke-orders.csv",
+  "jobId": "e520fe44-a1bc-4921-b246-f577367c1e39",
+  "queueName": "order-imports"
 }
 ```
 
 ### `GET /imports/:id`
+Polls import lifecycle (`UPLOADING` → `QUEUED` → `PROCESSING` → `COMPLETED` | `COMPLETED_WITH_ERRORS` | `FAILED` | `UPLOAD_FAILED`), `retryCount`, timestamps, row counters, and `errorSummary`:
 ```bash
 curl -H "Authorization: Bearer YOUR_DEV_AUTH_TOKEN" \
   http://localhost:3000/imports/<importId>
@@ -332,18 +349,18 @@ Run the live 10,000-row HTTP end-to-end benchmark (against running server + real
 npm run benchmark:10k
 ```
 
-**Observed 10,000-row live Docker benchmark (`http://127.0.0.1:3000`):**
+**Observed 10,000-row live async Docker benchmark (`http://127.0.0.1:3000` + `worker` + Redis + Real GCS ADC):**
 - **Input:** `10,000` rows (`672,890` bytes: `9,985` valid unique + `10` invalid + `5` duplicates including cross-customer)
-- **End-to-end latency:** **`3,914.6 ms`** (**`2,554.6 rows/sec`**) warm, and **`28,862 ms`** (**`346.5 rows/sec`**) on cold first request immediately after `docker compose down -v` (includes initial ADC OAuth token exchange, TLS handshake, and cold PostgreSQL buffers)
+- **HTTP `202 Accepted` upload + GCS stream + BullMQ enqueue:** **`994.7 ms`**
+- **End-to-end async completion (upload → GCS → Redis/BullMQ → worker GCS stream read → PostgreSQL shards, measured via `GET /imports/:id` polling):** **`4,670.0 ms`** (**`2,141.3 rows/sec`**; worker job duration **`3,598.37 ms`**)
 - **Shard split:** `shard_1: 2,371`, `shard_2: 7,614` (`9,985` inserted, `5` duplicates, `10` invalid)
-- **Status:** `COMPLETED_WITH_ERRORS`, verified via `GET /imports/:id`, `GET /orders/:orderId`, and `GET /orders?customerId=...` (`200 OK`)
+- **Status:** `COMPLETED_WITH_ERRORS` (`retryCount: 0`), verified via `GET /imports/:id`, `GET /orders/:orderId`, and `GET /orders?customerId=...` (`200 OK`)
 
 ---
 
 ## 17. Known Limitations & Production Considerations
 
-- **No global distributed 2PC:** Control DB (`order_registry`, `imports`) and shard DB transactions are independent PostgreSQL ACID transactions coordinated with claim/confirm/compensate and retry reconciliation.
-- **Synchronous request lifecycle:** `POST /upload-orders` streams synchronously (~3.9s for 10,000 rows). For much larger files (e.g., 1M+ rows), moving ingestion to a background worker (`QUEUED` → `202 Accepted`) with `FOR UPDATE SKIP LOCKED` is a straightforward next step.
-- **Write-only GCS IAM:** Because `roles/storage.objectCreator` cannot delete objects, CSVs uploaded before a downstream DB error remain in GCS unless cleaned up by a bucket lifecycle policy.
+- **No global distributed 2PC:** Control DB (`order_registry`, `imports`) and shard DB transactions are independent PostgreSQL ACID transactions coordinated with claim/confirm/compensate and stale-claim retry reconciliation.
+- **Retry classification & GCS read IAM:** Permanent errors (`MISSING_CSV_HEADERS`, `EMPTY_FILE`, `403 GCS_ACCESS_DENIED`, `404 GCS_OBJECT_NOT_FOUND`, `22*`/`23502`/`23514`/`42*` SQL states) are thrown as BullMQ `UnrecoverableError` (`0` retries), while transient errors (`ECONNRESET`, PG transient SQL states, `5xx`/network resets) retry with exponential backoff up to `IMPORT_JOB_ATTEMPTS`. If a worker fails permanently, the archived CSV remains in GCS unless cleaned up by a bucket lifecycle policy.
 - **Online resharding:** Adding physical shards and remapping `shard_registry` is supported structurally, but automated live data movement / CDC cutover is not implemented.
 - **Development-only auth:** Replace `devAuthMiddleware` with real JWT/OIDC verification before deploying to production (`NODE_ENV=production` refuses `devAuth`).

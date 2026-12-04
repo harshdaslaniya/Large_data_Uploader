@@ -82,6 +82,7 @@ function createOrderRepository({
             absentOrders.push({
               ...incoming,
               expectedImportId: item.owningImportId,
+              expectedClaimToken: item.owningClaimToken ?? null,
             });
           }
         }

@@ -9,6 +9,9 @@ const REDACTED_FIELDS = [
   '*.privateKey',
   '*.private_key',
   '*.credentials',
+  '*.redisUrl',
+  'redisUrl',
+  'REDIS_URL',
   'GOOGLE_APPLICATION_CREDENTIALS',
 ];
 

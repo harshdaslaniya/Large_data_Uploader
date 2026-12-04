@@ -128,8 +128,12 @@ function createOrderUploadController({
 
     busboyInstance.on('file', (fieldname, fileStream, info) => {
       // Prevent unhandled 'error' events if busboy or teardown destroys fileStream.
+      // When activeIngestPromise is active, let its catch handler finish DB cleanup
+      // and invoke failOnce with the root error instead of racing with teardown ABORT_ERR.
       fileStream.on('error', (err) => {
-        failOnce(err);
+        if (!activeIngestPromise) {
+          failOnce(err);
+        }
       });
 
       if (settled) {
@@ -185,7 +189,7 @@ function createOrderUploadController({
         });
       });
 
-      activeIngestPromise = orderImportService.ingestOrderCsvStream({
+      activeIngestPromise = orderImportService.enqueueOrderCsvUpload({
         filename: info.filename,
         contentType: info.mimeType || 'text/csv',
         stream: fileStream,
@@ -241,7 +245,7 @@ function createOrderUploadController({
           return;
         }
         settled = true;
-        res.status(201).json(result);
+        res.status(202).json(result);
       } catch (err) {
         failOnce(err);
       }

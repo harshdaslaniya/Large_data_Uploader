@@ -200,4 +200,102 @@ describe('GCS Storage Adapter (Mocked Unit Tests)', () => {
 
     assert.equal(writeStreamRef.destroyed, true);
   });
+
+  it('streams object bytes via createReadStream without buffering in memory', async () => {
+    const csvPayload = 'order_id,customer_id,order_date,order_amount,status\no1,c1,2026-12-01T00:00:00Z,10.00,PAID\n';
+
+    class FakeReadStorage {
+      bucket(name) {
+        assert.equal(name, 'test-bucket');
+        return {
+          file(objectName) {
+            assert.equal(objectName, 'imports/imp-1/orders.csv');
+            return {
+              createReadStream() {
+                return Readable.from([Buffer.from(csvPayload.slice(0, 20)), Buffer.from(csvPayload.slice(20))]);
+              },
+            };
+          },
+        };
+      }
+    }
+
+    const adapter = createGcsStorageAdapter({
+      projectId: 'test-project',
+      bucketName: 'test-bucket',
+      logger,
+      StorageClass: FakeReadStorage,
+    });
+
+    const readStream = adapter.createReadStream({ objectName: 'imports/imp-1/orders.csv' });
+    const chunks = [];
+    for await (const chunk of readStream) {
+      chunks.push(chunk);
+    }
+
+    assert.equal(Buffer.concat(chunks).toString('utf8'), csvPayload);
+  });
+
+  it('maps missing object, forbidden IAM, and read stream failures cleanly in createReadStream', async () => {
+    function makeFailingReadAdapter(errFactory) {
+      class FailingReadStorage {
+        bucket() {
+          return {
+            file() {
+              return {
+                createReadStream() {
+                  return new Readable({
+                    read() {
+                      this.destroy(errFactory());
+                    },
+                  });
+                },
+              };
+            },
+          };
+        }
+      }
+
+      return createGcsStorageAdapter({
+        projectId: 'test-project',
+        bucketName: 'test-bucket',
+        logger,
+        StorageClass: FailingReadStorage,
+      });
+    }
+
+    const notFoundAdapter = makeFailingReadAdapter(() =>
+      Object.assign(new Error('No such object: imports/missing.csv'), { code: 404 })
+    );
+    await assert.rejects(
+      async () => {
+        for await (const _chunk of notFoundAdapter.createReadStream({ objectName: 'imports/missing.csv' })) {
+          // no-op
+        }
+      },
+      (err) => err.code === 'GCS_OBJECT_NOT_FOUND' && err.statusCode === 404
+    );
+
+    const forbiddenAdapter = makeFailingReadAdapter(() =>
+      Object.assign(new Error('Caller does not have storage.objects.get access'), { code: 403 })
+    );
+    await assert.rejects(
+      async () => {
+        for await (const _chunk of forbiddenAdapter.createReadStream({ objectName: 'imports/secret.csv' })) {
+          // no-op
+        }
+      },
+      (err) => err.code === 'GCS_ACCESS_DENIED' && err.statusCode === 403
+    );
+
+    const networkAdapter = makeFailingReadAdapter(() => new Error('Socket reset'));
+    await assert.rejects(
+      async () => {
+        for await (const _chunk of networkAdapter.createReadStream({ objectName: 'imports/net.csv' })) {
+          // no-op
+        }
+      },
+      (err) => err.code === 'GCS_READ_FAILED' && err.statusCode === 502
+    );
+  });
 });

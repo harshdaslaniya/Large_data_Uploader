@@ -1,4 +1,5 @@
 const crypto = require('crypto');
+const { Readable } = require('stream');
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const request = require('supertest');
@@ -26,13 +27,18 @@ const { createDevAuthMiddleware } = require('../src/middlewares/devAuth');
 const { buildObjectName } = require('../src/infrastructure/gcs/gcsAdapter');
 
 function createMockGcs() {
+  const objects = new Map();
+
   return {
+    objects,
     async uploadStream({ importId, filename, contentType, stream, timestamp }) {
       const chunks = [];
       for await (const chunk of stream) {
-        chunks.push(chunk);
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
       }
+      const buffer = Buffer.concat(chunks);
       const objectName = buildObjectName({ importId, filename, timestamp });
+      objects.set(objectName, buffer);
       return {
         bucket: 'mock-orders-bucket',
         objectName,
@@ -40,11 +46,30 @@ function createMockGcs() {
         originalFilename: filename,
         sanitizedFilename: filename,
         contentType,
-        bytesUploaded: Buffer.concat(chunks).length,
+        bytesUploaded: buffer.length,
         uploadedAt: new Date().toISOString(),
         generation: '1',
         metadata: {},
       };
+    },
+    createReadStream({ objectName }) {
+      const buffer = objects.get(objectName);
+      if (!buffer) {
+        return new Readable({
+          read() {
+            this.destroy(new Error(`Mock GCS object not found: ${objectName}`));
+          },
+        });
+      }
+      return Readable.from(buffer);
+    },
+  };
+}
+
+function createMockImportQueue() {
+  return {
+    async enqueueImportJob(payload) {
+      return { jobId: payload.importId, queueName: 'order-imports' };
     },
   };
 }
@@ -56,6 +81,7 @@ describe('Read APIs Integration (GET /orders/:orderId, GET /orders, GET /imports
   let importRepository;
   let orderRegistryRepository;
   let orderRepository;
+  let orderImportService;
   let devAuthMiddleware;
   let app;
   const queriedShardIds = [];
@@ -103,11 +129,12 @@ describe('Read APIs Integration (GET /orders/:orderId, GET /orders, GET /imports
       logger,
     });
 
-    const orderImportService = createOrderImportService({
+    orderImportService = createOrderImportService({
       gcsStorageAdapter: createMockGcs(),
       gcsBucketName: 'mock-orders-bucket',
       importRepository,
       orderRepository,
+      importQueue: createMockImportQueue(),
       batchSize: 100,
       errorBatchSize: 50,
       logger,
@@ -175,8 +202,22 @@ describe('Read APIs Integration (GET /orders/:orderId, GET /orders, GET /imports
       .set('Authorization', `Bearer ${devAuthConfig.token}`)
       .attach('file', Buffer.from(csv), { filename: 'read-api.csv', contentType: 'text/csv' });
 
-    assert.equal(uploadRes.status, 201);
+    assert.equal(uploadRes.status, 202);
+    assert.equal(uploadRes.body.status, 'QUEUED');
     createdImportIds.push(uploadRes.body.importId);
+
+    // Check QUEUED state via GET /imports/:id before worker executes
+    const queuedImportRes = await request(app)
+      .get(`/imports/${uploadRes.body.importId}`)
+      .set('Authorization', `Bearer ${devAuthConfig.token}`);
+    assert.equal(queuedImportRes.status, 200);
+    assert.equal(queuedImportRes.body.status, 'QUEUED');
+    assert.equal(queuedImportRes.body.retryCount, 0);
+
+    await orderImportService.processQueuedImport({
+      importId: uploadRes.body.importId,
+      attemptNumber: 1,
+    });
 
     // 1. GET /orders/:orderId -> hits ONLY the single shard from order_registry
     queriedShardIds.length = 0;
@@ -261,6 +302,7 @@ describe('Read APIs Integration (GET /orders/:orderId, GET /orders, GET /imports
     assert.equal(importRes.status, 200);
     assert.equal(importRes.body.importId, uploadRes.body.importId);
     assert.equal(importRes.body.status, 'COMPLETED_WITH_ERRORS');
+    assert.equal(importRes.body.retryCount, 0);
     assert.equal(importRes.body.originalFilename, 'read-api.csv');
     assert.equal(importRes.body.totalRows, 4);
     assert.equal(importRes.body.validRows, 3);

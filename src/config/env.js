@@ -11,6 +11,15 @@ function isValidPostgresUrl(value) {
   }
 }
 
+function isValidRedisUrl(value) {
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === 'redis:' || parsed.protocol === 'rediss:';
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Parse a comma-separated list of `<physical_shard_id>=<postgres_url>` entries.
  * Supports any positive number of physical shards without hardcoding a fixed count.
@@ -63,6 +72,11 @@ const postgresUrlSchema = z
   .trim()
   .refine(isValidPostgresUrl, { message: 'Must be a valid postgres:// or postgresql:// URL' });
 
+const redisUrlSchema = z
+  .string()
+  .trim()
+  .refine(isValidRedisUrl, { message: 'Must be a valid redis:// or rediss:// URL' });
+
 const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().min(1).max(65535).default(3000),
@@ -92,6 +106,13 @@ const envSchema = z.object({
   DEV_AUTH_USER_ID: z.string().uuid().optional(),
   DEV_AUTH_USER_NAME: z.string().trim().min(1).default('Demo Admin'),
   DEV_AUTH_USER_EMAIL: z.string().trim().email().default('dev-admin@example.local'),
+
+  // Redis & BullMQ Queue configuration (Milestone 8+)
+  REDIS_URL: redisUrlSchema.default('redis://localhost:6379'),
+  IMPORT_QUEUE_NAME: z.string().trim().min(1).default('order-imports'),
+  IMPORT_JOB_ATTEMPTS: z.coerce.number().int().min(1).max(20).default(4),
+  IMPORT_JOB_BACKOFF_MS: z.coerce.number().int().min(100).max(300000).default(2000),
+  WORKER_CONCURRENCY: z.coerce.number().int().min(1).max(50).default(2),
 });
 
 /**
@@ -200,6 +221,24 @@ function requireGcsConfig(config) {
 }
 
 /**
+ * Return validated Redis and BullMQ queue/retry configuration.
+ * @param {ReturnType<typeof parseEnv>} config
+ */
+function requireQueueConfig(config) {
+  if (!config.REDIS_URL) {
+    throw new Error('Missing required environment variable: REDIS_URL');
+  }
+
+  return Object.freeze({
+    redisUrl: config.REDIS_URL,
+    queueName: config.IMPORT_QUEUE_NAME,
+    jobAttempts: config.IMPORT_JOB_ATTEMPTS,
+    jobBackoffMs: config.IMPORT_JOB_BACKOFF_MS,
+    workerConcurrency: config.WORKER_CONCURRENCY,
+  });
+}
+
+/**
  * Load variables from `.env` (unless already provided by the host) and validate them.
  * @param {{ envFilePath?: string }} [options]
  */
@@ -215,5 +254,6 @@ module.exports = {
   requireDatabaseConfig,
   requireDevAuthConfig,
   requireGcsConfig,
+  requireQueueConfig,
   loadEnv,
 };

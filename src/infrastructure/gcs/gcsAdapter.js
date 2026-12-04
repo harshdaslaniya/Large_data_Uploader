@@ -1,5 +1,5 @@
 const path = require('path');
-const { Transform } = require('stream');
+const { PassThrough, Transform } = require('stream');
 const { pipeline } = require('stream/promises');
 const { Storage } = require('@google-cloud/storage');
 const { AppError } = require('../../middlewares/errorHandler');
@@ -193,6 +193,81 @@ function createGcsStorageAdapter({ projectId, bucketName, logger, StorageClass =
           code: 'GCS_UPLOAD_FAILED',
         });
       }
+    },
+
+    /**
+     * Open a streaming Readable for an existing GCS object without buffering the file in memory.
+     * Note: Reading from GCS requires `roles/storage.objectViewer` (or equivalent read IAM).
+     * @param {{ objectName: string }} params
+     * @returns {import('stream').Readable}
+     */
+    createReadStream({ objectName }) {
+      if (!objectName || typeof objectName !== 'string' || objectName.trim() === '') {
+        throw new Error('objectName is required for createReadStream');
+      }
+
+      const cleanObjectName = objectName.trim();
+      const file = bucket.file(cleanObjectName);
+      const sourceStream = file.createReadStream();
+      const outStream = new PassThrough();
+
+      if (logger) {
+        logger.info(
+          { bucket: bucketName, objectName: cleanObjectName },
+          'Opening GCS read stream'
+        );
+      }
+
+      sourceStream.on('error', (err) => {
+        const isNotFound =
+          err.code === 404 ||
+          err.code === 'ENOENT' ||
+          /no such object|not found/i.test(err.message || '');
+        const isForbidden = err.code === 403 || /permission|forbidden|denied/i.test(err.message || '');
+
+        let mappedError;
+        if (isNotFound) {
+          mappedError = new AppError(`GCS object not found: ${cleanObjectName}`, {
+            statusCode: 404,
+            code: 'GCS_OBJECT_NOT_FOUND',
+          });
+        } else if (isForbidden) {
+          mappedError = new AppError(`GCS read permission denied for ${cleanObjectName}: ${err.message}`, {
+            statusCode: 403,
+            code: 'GCS_ACCESS_DENIED',
+          });
+        } else {
+          mappedError = new AppError(`GCS read failed: ${err.message}`, {
+            statusCode: 502,
+            code: 'GCS_READ_FAILED',
+          });
+        }
+
+        if (logger) {
+          logger.error(
+            {
+              bucket: bucketName,
+              objectName: cleanObjectName,
+              errCode: mappedError.code,
+              errMessage: err.message,
+            },
+            'GCS read stream failed'
+          );
+        }
+
+        if (!outStream.destroyed) {
+          outStream.destroy(mappedError);
+        }
+      });
+
+      outStream.on('close', () => {
+        if (!sourceStream.destroyed) {
+          sourceStream.destroy();
+        }
+      });
+
+      sourceStream.pipe(outStream);
+      return outStream;
     },
   };
 }

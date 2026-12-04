@@ -6,9 +6,32 @@ const { createPostgresManager } = require('../src/infrastructure/postgres/poolMa
 
 /**
  * Generate a 10,000-row CSV (9,985 valid + 10 invalid + 5 duplicates including cross-customer),
- * upload it to the running HTTP server (`POST /upload-orders`), verify Read APIs,
- * and report exact measured timings and shard counts.
+ * upload it to the running HTTP server (`POST /upload-orders` -> 202 Accepted), poll `GET /imports/:id`
+ * until the background BullMQ worker completes, verify Read APIs, and report exact measured timings.
  */
+async function pollImportUntilTerminal(baseUrl, importId, headers, { timeoutMs = 60000, intervalMs = 100 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const res = await fetch(`${baseUrl}/imports/${importId}`, { headers });
+    const body = await res.json();
+    if (!res.ok) {
+      throw new Error(`Polling GET /imports/${importId} failed (${res.status}): ${JSON.stringify(body)}`);
+    }
+
+    if (
+      body.status === 'COMPLETED' ||
+      body.status === 'COMPLETED_WITH_ERRORS' ||
+      body.status === 'FAILED' ||
+      body.status === 'UPLOAD_FAILED'
+    ) {
+      return { res, body };
+    }
+
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
+
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for import ${importId} to finish`);
+}
 async function main() {
   const config = loadEnv();
   const dbConfig = requireDatabaseConfig(config);
@@ -87,7 +110,7 @@ async function main() {
     },
     body: form,
   });
-  const elapsedMs = Number(process.hrtime.bigint() - startedNs) / 1e6;
+  const enqueueElapsedMs = Number(process.hrtime.bigint() - startedNs) / 1e6;
 
   const uploadBody = await uploadRes.json();
   if (!uploadRes.ok) {
@@ -95,15 +118,26 @@ async function main() {
   }
 
   const headers = { Authorization: `Bearer ${devAuth.token}` };
-  const [importRes, orderByIdRes, customerOrdersRes] = await Promise.all([
-    fetch(`${baseUrl}/imports/${uploadBody.importId}`, { headers }),
+  const { res: importRes, body: importDetails } = await pollImportUntilTerminal(
+    baseUrl,
+    uploadBody.importId,
+    headers
+  );
+  const elapsedMs = Number(process.hrtime.bigint() - startedNs) / 1e6;
+
+  if (importDetails.status === 'FAILED' || importDetails.status === 'UPLOAD_FAILED') {
+    throw new Error(
+      `Background import ${uploadBody.importId} ended with ${importDetails.status}: ${importDetails.errorSummary}`
+    );
+  }
+
+  const [orderByIdRes, customerOrdersRes] = await Promise.all([
     fetch(`${baseUrl}/orders/${firstOrderId}`, { headers }),
     fetch(`${baseUrl}/orders?customerId=${encodeURIComponent(firstCustomerId)}&limit=5&offset=0`, {
       headers,
     }),
   ]);
 
-  const importDetails = await importRes.json();
   const orderById = await orderByIdRes.json();
   const customerOrders = await customerOrdersRes.json();
 
@@ -129,24 +163,32 @@ async function main() {
     fs.rmSync(csvPath, { force: true });
   }
 
-  const rowsPerSecond = Number(((uploadBody.totalRows / elapsedMs) * 1000).toFixed(1));
+  const rowsPerSecond = Number(((importDetails.totalRows / elapsedMs) * 1000).toFixed(1));
   console.log(
     JSON.stringify(
       {
         baseUrl,
         fileSizeBytes: fileStat.size,
+        enqueueElapsedMs: Number(enqueueElapsedMs.toFixed(1)),
         elapsedMs: Number(elapsedMs.toFixed(1)),
         rowsPerSecond,
         uploadResponse: {
+          httpStatus: uploadRes.status,
           importId: uploadBody.importId,
           status: uploadBody.status,
-          totalRows: uploadBody.totalRows,
-          validRows: uploadBody.validRows,
-          invalidRows: uploadBody.invalidRows,
-          insertedRows: uploadBody.insertedRows,
-          duplicateRows: uploadBody.duplicateRows,
+          jobId: uploadBody.jobId,
           gcsBucket: uploadBody.gcsBucket,
           gcsObjectPath: uploadBody.gcsObjectPath,
+        },
+        finalImport: {
+          importId: importDetails.importId,
+          status: importDetails.status,
+          retryCount: importDetails.retryCount,
+          totalRows: importDetails.totalRows,
+          validRows: importDetails.validRows,
+          invalidRows: importDetails.invalidRows,
+          insertedRows: importDetails.insertedRows,
+          duplicateRows: importDetails.duplicateRows,
         },
         shardCounts,
         readApiChecks: {

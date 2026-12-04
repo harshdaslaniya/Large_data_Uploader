@@ -81,4 +81,65 @@ describe('PostgreSQL Live Connectivity & Migrations (Control + Shards)', () => {
       assert.ok(shardResult.skipped.includes('001_init_orders_schema.sql'));
     }
   });
+
+  it('enforces uniqueness on import_errors(import_id, row_number) and preserves single retry_count column', async () => {
+    const crypto = require('crypto');
+    const controlPool = manager.getControlPool();
+
+    const indexRes = await controlPool.query(`
+      SELECT indexname, indexdef
+      FROM pg_indexes
+      WHERE schemaname = 'public' AND tablename = 'import_errors'
+    `);
+    assert.ok(
+      indexRes.rows.some(
+        (r) =>
+          r.indexname === 'uq_import_errors_import_row' &&
+          /CREATE UNIQUE INDEX/i.test(r.indexdef)
+      )
+    );
+
+    const colRes = await controlPool.query(`
+      SELECT column_name
+      FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'imports'
+    `);
+    const importCols = colRes.rows.map((r) => r.column_name);
+    assert.ok(importCols.includes('retry_count'));
+    assert.ok(importCols.includes('queued_at'));
+    assert.ok(importCols.includes('last_attempt_at'));
+
+    const importId = crypto.randomUUID();
+    await controlPool.query(
+      `
+        INSERT INTO imports (id, original_filename, gcs_bucket, gcs_object_name, status)
+        VALUES ($1, 'mig006.csv', 'bucket', 'imports/mig006.csv', 'QUEUED')
+      `,
+      [importId]
+    );
+
+    try {
+      await controlPool.query(
+        `
+          INSERT INTO import_errors (import_id, row_number, error_code, error_message)
+          VALUES ($1, 3, 'INVALID_ORDER_DATE', 'bad date')
+        `,
+        [importId]
+      );
+
+      await assert.rejects(
+        () =>
+          controlPool.query(
+            `
+              INSERT INTO import_errors (import_id, row_number, error_code, error_message)
+              VALUES ($1, 3, 'INVALID_ORDER_DATE', 'duplicate row error')
+            `,
+            [importId]
+          ),
+        (err) => err.code === '23505'
+      );
+    } finally {
+      await controlPool.query('DELETE FROM imports WHERE id = $1', [importId]);
+    }
+  });
 });

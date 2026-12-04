@@ -151,8 +151,18 @@ function createOrderRegistryRepository(controlPool) {
                 existingCustomerId: row.customer_id,
                 existingPhysicalShardId: row.physical_shard_id,
               });
+            } else if (row.import_id === importId && row.claim_token !== claimToken) {
+              // Stale PENDING claim left by an earlier crashed/retrying attempt of this SAME importId.
+              reconcilablePending.push({
+                orderId: row.order_id,
+                existingCustomerId: row.customer_id,
+                existingVirtualShardId: row.virtual_shard_id,
+                existingPhysicalShardId: row.physical_shard_id,
+                owningImportId: row.import_id,
+                owningClaimToken: row.claim_token,
+              });
             } else if (row.import_status === 'PROCESSING') {
-              // Owned by an active in-flight import; must NOT steal or double-insert.
+              // Owned by a DIFFERENT active in-flight import; must NOT steal or double-insert.
               activePendingDuplicates.push({
                 orderId: row.order_id,
                 existingCustomerId: row.customer_id,
@@ -203,6 +213,7 @@ function createOrderRegistryRepository(controlPool) {
       const customerIds = orders.map((o) => o.customer_id);
       const virtualShardIds = orders.map((o) => o.virtual_shard_id);
       const expectedImportIds = orders.map((o) => o.expectedImportId);
+      const expectedClaimTokens = orders.map((o) => o.expectedClaimToken ?? null);
 
       const res = await controlPool.query(
         `
@@ -219,14 +230,25 @@ function createOrderRegistryRepository(controlPool) {
             $1::text[],
             $2::text[],
             $3::integer[],
-            $7::uuid[]
-          ) AS u(order_id, customer_id, virtual_shard_id, expected_import_id)
+            $7::uuid[],
+            $8::uuid[]
+          ) AS u(order_id, customer_id, virtual_shard_id, expected_import_id, expected_claim_token)
           WHERE r.order_id = u.order_id
             AND r.state = 'PENDING'
             AND r.import_id = u.expected_import_id
+            AND r.claim_token IS NOT DISTINCT FROM u.expected_claim_token
           RETURNING r.order_id
         `,
-        [orderIds, customerIds, virtualShardIds, physicalShardId, importId, claimToken, expectedImportIds]
+        [
+          orderIds,
+          customerIds,
+          virtualShardIds,
+          physicalShardId,
+          importId,
+          claimToken,
+          expectedImportIds,
+          expectedClaimTokens,
+        ]
       );
 
       return {

@@ -3,11 +3,17 @@ const {
   requireDatabaseConfig,
   requireDevAuthConfig,
   requireGcsConfig,
+  requireQueueConfig,
 } = require('./config/env');
 const { createLogger } = require('./utils/logger');
 const { createApp } = require('./app');
 const { createPostgresManager } = require('./infrastructure/postgres/poolManager');
 const { createGcsStorageAdapter } = require('./infrastructure/gcs/gcsAdapter');
+const {
+  createRedisConnection,
+  closeRedisConnection,
+} = require('./infrastructure/queue/redisConnection');
+const { createImportQueue } = require('./infrastructure/queue/importQueue');
 const { createUserRepository } = require('./modules/users/userRepository');
 const { createShardRegistryRepository } = require('./modules/shards/shardRegistryRepository');
 const { createShardRouter } = require('./modules/shards/shardRouter');
@@ -26,6 +32,8 @@ function startServer() {
   });
 
   let postgresManager = null;
+  let redisConnection = null;
+  let importQueue = null;
   let devAuthMiddleware;
   let orderImportService;
   let orderRepository;
@@ -74,8 +82,21 @@ function startServer() {
 
     if (config.GCP_PROJECT_ID && config.GCS_BUCKET_NAME) {
       const gcsConfig = requireGcsConfig(config);
+      const queueConfig = requireQueueConfig(config);
       const gcsStorageAdapter = createGcsStorageAdapter({
         ...gcsConfig,
+        logger,
+      });
+
+      redisConnection = createRedisConnection({
+        redisUrl: queueConfig.redisUrl,
+        logger,
+      });
+      importQueue = createImportQueue({
+        queueName: queueConfig.queueName,
+        connection: redisConnection,
+        jobAttempts: queueConfig.jobAttempts,
+        jobBackoffMs: queueConfig.jobBackoffMs,
         logger,
       });
 
@@ -84,12 +105,13 @@ function startServer() {
         gcsBucketName: gcsConfig.bucketName,
         importRepository,
         orderRepository,
+        importQueue,
         batchSize: config.BATCH_SIZE,
         errorBatchSize: config.ERROR_BATCH_SIZE,
         logger,
       });
 
-      logger.info('Order upload and read APIs initialized');
+      logger.info('Order async upload queue and read APIs initialized');
     }
   }
 
@@ -114,13 +136,19 @@ function startServer() {
         process.exit(1);
       }
 
-      if (postgresManager) {
-        try {
-          await postgresManager.closeAll();
-        } catch (dbErr) {
-          logger.error({ err: dbErr }, 'Error while closing PostgreSQL pools');
-          process.exit(1);
+      try {
+        if (importQueue) {
+          await importQueue.close();
         }
+        if (redisConnection) {
+          await closeRedisConnection(redisConnection);
+        }
+        if (postgresManager) {
+          await postgresManager.closeAll();
+        }
+      } catch (closeErr) {
+        logger.error({ err: closeErr }, 'Error during shutdown resource cleanup');
+        process.exit(1);
       }
 
       logger.info('HTTP server closed cleanly');
