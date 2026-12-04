@@ -1,0 +1,73 @@
+{
+  "info": {
+    "name": "Order Import Backend API",
+    "description": "Postman collection for the Scalable Node.js Order Import Backend (PostgreSQL sharding + GCS ADC).",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "baseUrl", "value": "http://localhost:3000" },
+    { "key": "devToken", "value": "REPLACE_WITH_DEV_AUTH_TOKEN_FROM_ENV" },
+    { "key": "importId", "value": "" },
+    { "key": "orderId", "value": "550e8400-e29b-41d4-a716-446655440001" },
+    { "key": "customerId", "value": "cust_1001" }
+  ],
+  "item": [
+    {
+      "name": "Health Check",
+      "request": {
+        "method": "GET",
+        "url": "{{baseUrl}}/health"
+      }
+    },
+    {
+      "name": "Dev Auth Identity Check",
+      "request": {
+        "method": "GET",
+        "header": [{ "key": "Authorization", "value": "Bearer {{devToken}}" }],
+        "url": "{{baseUrl}}/dev/me"
+      }
+    },
+    {
+      "name": "Upload Orders CSV",
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Authorization", "value": "Bearer {{devToken}}" }],
+        "body": {
+          "mode": "formdata",
+          "formdata": [
+            {
+              "key": "file",
+              "type": "file",
+              "src": "samples/smoke-orders.csv"
+            }
+          ]
+        },
+        "url": "{{baseUrl}}/upload-orders"
+      }
+    },
+    {
+      "name": "Get Import By ID",
+      "request": {
+        "method": "GET",
+        "header": [{ "key": "Authorization", "value": "Bearer {{devToken}}" }],
+        "url": "{{baseUrl}}/imports/{{importId}}"
+      }
+    },
+    {
+      "name": "Get Order By ID",
+      "request": {
+        "method": "GET",
+        "header": [{ "key": "Authorization", "value": "Bearer {{devToken}}" }],
+        "url": "{{baseUrl}}/orders/{{orderId}}"
+      }
+    },
+    {
+      "name": "List Orders By Customer (Paginated)",
+      "request": {
+        "method": "GET",
+        "header": [{ "key": "Authorization", "value": "Bearer {{devToken}}" }],
+        "url": "{{baseUrl}}/orders?customerId={{customerId}}&limit=20&offset=0"
+      }
+    }
+  ]
+}

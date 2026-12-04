@@ -1,0 +1,26 @@
+# Dependencies
+node_modules/
+
+# Environment & Local Secrets
+.env
+.env.*
+!.env.example
+
+# Google Cloud Credentials / Private Keys (NEVER commit)
+*service-account*.json
+*credentials*.json
+application_default_credentials.json
+gcloud/
+*.pem
+*.key
+*.p12
+
+# Logs, Temp Uploads & Test Artifacts
+logs/
+*.log
+uploads/
+coverage/
+
+# OS & Editor Files
+.DS_Store
+Thumbs.db
